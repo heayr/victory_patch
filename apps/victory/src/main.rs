@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod compile;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -156,6 +157,14 @@ enum Command {
     /// Show the active target compiler profile, deterministic cache fingerprint,
     /// and recommended hardware tuning parameters.
     CompilerInfo,
+    /// Target-specific AOT shader precompilation using the Zen 3 + Ada 8GB profile
+    /// (Wave32, SM 6.6, deterministic cache + crash-safe negative cache).
+    Compile {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: physical cores from target profile).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -252,6 +261,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         Command::CompilerInfo => show_compiler_info(),
+        Command::Compile { paths, jobs } => compile::run(paths, jobs),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

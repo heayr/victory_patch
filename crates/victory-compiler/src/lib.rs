@@ -6,6 +6,8 @@
 //! - [`pass`]: Verifiable `IR -> IR` pass pipeline with invariant checking.
 //! - [`pgo`]: Profile-guided memory classification and hot PSO metadata.
 
+pub mod alignment;
+pub mod aot;
 pub mod cache;
 pub mod pass;
 pub mod pgo;
@@ -14,6 +16,8 @@ pub mod target;
 /// Bump whenever compiler lowering or cache binary layout changes.
 pub const COMPILER_VERSION: u32 = 1;
 
+pub use alignment::{BufferBinding, ShaderAlignmentIr, StaticAlignmentPass};
+pub use aot::{AotReport, compile_batch};
 pub use cache::{ArtifactCache, ArtifactKind, CacheKey};
 pub use pass::{Pass, PassContext, PassManager, PassReport, Verifiable};
 pub use pgo::{MemoryRegion, MemoryRegionClass, PgoProfile};
