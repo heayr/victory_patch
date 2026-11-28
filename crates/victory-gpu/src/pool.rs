@@ -65,7 +65,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep => {
+            // On 8 GB cards (~7.2 GiB DXGI budget), keeping 64 blocks (4 GiB)
+            // starves active textures and pushes them into sysmem.
+            let (pct, cap) = if budget <= 9 << 30 { (75, 8) } else { (85, SPARE_KEPT) };
+            if u128::from(used) * 100 < u128::from(budget) * pct {
+                cap
+            } else {
+                SPARE
+            }
+        }
         _ => SPARE,
     }
 }
