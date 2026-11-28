@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use victory_compiler::{
@@ -11,6 +11,16 @@ use victory_compiler::{
 };
 
 use crate::shader::{MAX_FILE, sources};
+
+fn is_media_skip(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "bk2" | "bik" | "mp4" | "webm" | "wav" | "ogg" | "wem" | "bnk" | "pdb" | "log"
+    )
+}
 
 pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let profile = TargetProfile::zen3_ada_8gb();
@@ -23,11 +33,32 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     victory_shader::emit::set_host_rdna(false);
     victory_hle::modules::d3d12x::use_shader_cache(shader_cache);
 
+    let wave_flag = format!("wave{}", profile.gpu.wave_size);
+    let sm_flag = format!(
+        "sm{}.{}",
+        profile.gpu.shader_model_major, profile.gpu.shader_model_minor
+    );
+    let flags = [wave_flag.as_str(), sm_flag.as_str()];
+    let workers = jobs.unwrap_or_else(|| profile.aot_worker_threads());
+
     let paths = crate::default_paths(paths)?;
-    let scan_started = Instant::now();
+    let started = Instant::now();
+    let mut last_log = Instant::now();
     let mut seen = HashSet::new();
-    let mut payloads: Vec<Vec<u8>> = Vec::new();
-    let mut files_scanned = 0usize;
+    let mut files_checked = 0usize;
+    let mut total_shaders = 0usize;
+    let mut total_compiled = 0usize;
+    let mut total_hits = 0usize;
+    let mut total_bad = 0usize;
+    let mut total_failed = 0usize;
+
+    println!(
+        "[aot] target={} ({}), {} workers",
+        profile.id,
+        profile.fingerprint(),
+        workers
+    );
+    let _ = std::io::stdout().flush();
 
     for root in &paths {
         println!("[scan] walking {}", root.display());
@@ -36,95 +67,92 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             if !entry.file_type().is_file() {
                 continue;
             }
-            files_scanned += 1;
-            if files_scanned.is_multiple_of(500) {
-                println!(
-                    "[scan] {:.1}s | {} files checked | {} unique shader containers",
-                    scan_started.elapsed().as_secs_f64(),
-                    files_scanned,
-                    payloads.len()
-                );
-                let _ = std::io::stdout().flush();
-            }
-            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            let path = entry.path();
+            if is_media_skip(path) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if len == 0 || len > MAX_FILE {
+                continue;
+            }
+            files_checked += 1;
+            if len >= (32 << 20) || last_log.elapsed() >= Duration::from_secs(2) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                println!(
+                    "[scan] {:5.1}s | file #{:<4} ({:>4} MB) {} | shaders so far: {}",
+                    started.elapsed().as_secs_f64(),
+                    files_checked,
+                    len >> 20,
+                    name,
+                    total_shaders
+                );
+                let _ = std::io::stdout().flush();
+                last_log = Instant::now();
+            }
+
+            let Ok(data) = std::fs::read(path) else {
                 continue;
             };
             let found = sources(&data);
             if found.is_empty() {
                 continue;
             }
+
+            let mut file_payloads: Vec<Vec<u8>> = Vec::new();
             for source in found {
                 let Some(bytes) = source.bytes() else { continue };
                 let hash = blake3::hash(&bytes);
                 if seen.insert(hash) {
-                    payloads.push(bytes.into_owned());
+                    file_payloads.push(bytes.into_owned());
                 }
             }
+            if file_payloads.is_empty() {
+                continue;
+            }
+
+            let slices: Vec<&[u8]> = file_payloads.iter().map(Vec::as_slice).collect();
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+            println!(
+                "[aot]  compiling {} containers from {}...",
+                slices.len(),
+                file_name
+            );
+            let _ = std::io::stdout().flush();
+
+            let report = compile_batch_with_progress(
+                &slices,
+                ArtifactKind::ShaderDxil,
+                &profile,
+                &cache,
+                &flags,
+                Some(workers),
+                |bytes| victory_hle::modules::d3d12x::precompile(bytes).map(|_| b"ok".to_vec()),
+                |p| {
+                    if p.done.is_multiple_of(250) || p.done == p.total {
+                        let pct = (p.done * 100) / p.total.max(1);
+                        println!(
+                            "[aot]    {:>5}/{:<5} ({:>3}%) | compiled: {} | hits: {} | bad: {} | failed: {}",
+                            p.done,
+                            p.total,
+                            pct,
+                            p.compiled,
+                            p.cache_hits,
+                            p.negative_skipped,
+                            p.failed
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
+                },
+            )?;
+
+            total_shaders += report.total;
+            total_compiled += report.compiled;
+            total_hits += report.cache_hits;
+            total_bad += report.negative_skipped;
+            total_failed += report.failed;
+            last_log = Instant::now();
         }
     }
-
-    println!(
-        "[scan] done in {:.1}s: {} files checked, {} unique shader containers",
-        scan_started.elapsed().as_secs_f64(),
-        files_scanned,
-        payloads.len()
-    );
-    let _ = std::io::stdout().flush();
-
-    if payloads.is_empty() {
-        println!("[aot] no shader containers found (check path or archive format).");
-        return Ok(());
-    }
-
-    let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-    let wave_flag = format!("wave{}", profile.gpu.wave_size);
-    let sm_flag = format!(
-        "sm{}.{}",
-        profile.gpu.shader_model_major, profile.gpu.shader_model_minor
-    );
-    let flags = [wave_flag.as_str(), sm_flag.as_str()];
-
-    println!(
-        "[aot] start: target={} ({}), {} shaders, {} workers",
-        profile.id,
-        profile.fingerprint(),
-        slices.len(),
-        jobs.unwrap_or_else(|| profile.aot_worker_threads())
-    );
-    let _ = std::io::stdout().flush();
-
-    let report = compile_batch_with_progress(
-        &slices,
-        ArtifactKind::ShaderDxil,
-        &profile,
-        &cache,
-        &flags,
-        jobs,
-        |bytes| victory_hle::modules::d3d12x::precompile(bytes).map(|_| b"ok".to_vec()),
-        |p| {
-            if p.done.is_multiple_of(250) || p.done == p.total {
-                let pct = (p.done * 100) / p.total.max(1);
-                let secs = p.elapsed.as_secs_f64().max(0.001);
-                let rate = p.done as f64 / secs;
-                println!(
-                    "[aot] {:6.1}s | {:>5}/{:<5} ({:>3}%) | compiled: {:>5} | hits: {:>5} | bad: {:>3} | failed: {:>3} | {:.0}/s",
-                    secs,
-                    p.done,
-                    p.total,
-                    pct,
-                    p.compiled,
-                    p.cache_hits,
-                    p.negative_skipped,
-                    p.failed,
-                    rate
-                );
-                let _ = std::io::stdout().flush();
-            }
-        },
-    )?;
 
     let pgo_path = compiler_cache_dir.join("pgo.toml");
     if !pgo_path.exists() {
@@ -132,13 +160,14 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     }
 
     println!(
-        "[aot] done in {:.1}s: {} total | {} compiled | {} cache hits | {} bad skipped | {} failed",
-        report.elapsed.as_secs_f64(),
-        report.total,
-        report.compiled,
-        report.cache_hits,
-        report.negative_skipped,
-        report.failed,
+        "[aot] done in {:.1}s: {} files | {} shaders | {} compiled | {} cache hits | {} bad skipped | {} failed",
+        started.elapsed().as_secs_f64(),
+        files_checked,
+        total_shaders,
+        total_compiled,
+        total_hits,
+        total_bad,
+        total_failed,
     );
     Ok(())
 }
