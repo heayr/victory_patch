@@ -132,13 +132,28 @@ mod win_ui {
 
     fn find_game_exe(game_dir: &Path) -> Option<PathBuf> {
         let entries = std::fs::read_dir(game_dir).ok()?;
-        let mut exes: Vec<PathBuf> = entries
+        let mut exes: Vec<(u64, PathBuf)> = entries
             .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                    return None;
+                }
+                let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "foxhound.exe" | "victory.exe" | "zen3-ada-compiler.exe"
+                ) || name.starts_with("unins")
+                {
+                    return None;
+                }
+                let len = e.metadata().map_or(0, |m| m.len());
+                Some((len, p))
+            })
             .collect();
-        exes.sort();
-        exes.into_iter().next()
+        // Prefer the actual title binary (e.g. game_scarlett_master.exe, ~114 MB) over small helpers.
+        exes.sort_by(|a, b| b.0.cmp(&a.0));
+        exes.into_iter().next().map(|(_, p)| p)
     }
 
     fn spawn_worker(hwnd: HWND, tx: Sender<String>, mut cmd: Command, header: String) {
