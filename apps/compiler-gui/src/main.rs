@@ -142,10 +142,11 @@ mod win_ui {
     }
 
     fn spawn_worker(hwnd: HWND, tx: Sender<String>, mut cmd: Command, header: String) {
+        let hwnd_raw = hwnd as usize;
         std::thread::spawn(move || {
             let _ = tx.send(header);
             // SAFETY: valid HWND posted cross-thread.
-            unsafe { PostMessageW(hwnd, WM_APP_LOG, 0, 0) };
+            unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, 0) };
 
             match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
                 Ok(mut child) => {
@@ -154,7 +155,7 @@ mod win_ui {
                         std::thread::spawn(move || {
                             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                                 let _ = tx_out.send(line);
-                                unsafe { PostMessageW(hwnd, WM_APP_LOG, 0, 0) };
+                                unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, 0) };
                             }
                         });
                     }
@@ -163,7 +164,7 @@ mod win_ui {
                         std::thread::spawn(move || {
                             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                                 let _ = tx_err.send(format!("[stderr] {line}"));
-                                unsafe { PostMessageW(hwnd, WM_APP_LOG, 0, 0) };
+                                unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, 0) };
                             }
                         });
                     }
@@ -175,8 +176,8 @@ mod win_ui {
                 }
             }
             unsafe {
-                PostMessageW(hwnd, WM_APP_LOG, 0, 0);
-                PostMessageW(hwnd, WM_APP_DONE, 0, 0);
+                PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, 0);
+                PostMessageW(hwnd_raw as HWND, WM_APP_DONE, 0, 0);
             }
         });
     }
