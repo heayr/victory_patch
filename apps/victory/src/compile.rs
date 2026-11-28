@@ -35,7 +35,7 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 let Some(bytes) = source.bytes() else { continue };
                 let hash = blake3::hash(&bytes);
                 if seen.insert(hash) {
-                    payloads.push(bytes);
+                    payloads.push(bytes.into_owned());
                 }
             }
         }
