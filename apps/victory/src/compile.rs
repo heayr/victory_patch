@@ -12,17 +12,36 @@ use victory_compiler::{
 
 use crate::shader::{MAX_FILE, sources};
 
-fn is_media_skip(path: &std::path::Path) -> bool {
+fn should_skip_file(path: &std::path::Path, len: u64, full: bool) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
+    let ext = ext.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
         "bk2" | "bik" | "mp4" | "webm" | "wav" | "ogg" | "wem" | "bnk" | "pdb" | "log"
-    )
+    ) {
+        return true;
+    }
+    if full {
+        return false;
+    }
+    // Skip giant world/texture/map archives unless explicitly requested with --full.
+    if ext == "ttpf" && len > (64 << 20) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let likely_shaders = ["shader", "graphics", "fx", "common", "base", "patch", "update"]
+            .iter()
+            .any(|k| name.contains(k));
+        return !likely_shaders;
+    }
+    false
 }
 
-pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>, full: bool) -> Result<()> {
     let profile = TargetProfile::zen3_ada_8gb();
     let cfg = victory_core::Config::load()?;
     let shader_cache = cfg.cache_subdir("shaders")?;
@@ -68,11 +87,8 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 continue;
             }
             let path = entry.path();
-            if is_media_skip(path) {
-                continue;
-            }
             let len = entry.metadata().map_or(0, |m| m.len());
-            if len == 0 || len > MAX_FILE {
+            if len == 0 || len > MAX_FILE || should_skip_file(path, len, full) {
                 continue;
             }
             files_checked += 1;

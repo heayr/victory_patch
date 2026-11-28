@@ -164,6 +164,9 @@ enum Command {
         /// Worker threads (default: physical cores from target profile).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Also scan giant (>64 MB) world/map archives.
+        #[arg(long)]
+        full: bool,
     },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
@@ -261,7 +264,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         Command::CompilerInfo => show_compiler_info(),
-        Command::Compile { paths, jobs } => compile::run(paths, jobs),
+        Command::Compile { paths, jobs, full } => compile::run(paths, jobs, full),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output
