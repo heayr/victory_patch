@@ -248,11 +248,6 @@ fn card_limits() -> (u64, u64) {
         {
             min_bytes = kib << 10;
         }
-        // On 8 GB cards (WDDM budget <= 9 GiB), keeping 64 KiB buffers in VRAM
-        // consumes ~1 GB and starves city textures; keep only >= 256 KiB buffers.
-        if vram_budget.is_some_and(|b| b <= 9 << 30) && min_bytes < (256 << 10) {
-            min_bytes = 256 << 10;
-        }
         if card_all() {
             min_bytes = 0;
         }
@@ -1786,7 +1781,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
-    let step = (n / (threads * 8)).clamp(1, 16);
+    let step = if n >= 256 { 4 } else { 1 };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
