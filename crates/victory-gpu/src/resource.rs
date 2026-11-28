@@ -2016,6 +2016,9 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
+    } else if budget <= 9u64 << 30 && crate::streamline::serving() {
+        // Leave headroom for DLSS / Frame Generation on <=9 GiB VRAM cards.
+        budget / 100 * 78
     } else {
         line_for(budget)
     }
