@@ -17,7 +17,7 @@ pub mod target;
 pub const COMPILER_VERSION: u32 = 1;
 
 pub use alignment::{BufferBinding, ShaderAlignmentIr, StaticAlignmentPass};
-pub use aot::{AotReport, compile_batch};
+pub use aot::{AotProgress, AotReport, compile_batch, compile_batch_with_progress};
 pub use cache::{ArtifactCache, ArtifactKind, CacheKey};
 pub use pass::{Pass, PassContext, PassManager, PassReport, Verifiable};
 pub use pgo::{MemoryRegion, MemoryRegionClass, PgoProfile};
