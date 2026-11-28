@@ -25,10 +25,9 @@ mod win_ui {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CW_USEDEFAULT, CreateWindowExW,
-        DefWindowProcW, DispatchMessageW, EM_REPLACESEL, EM_SETSEL, EnableWindow, GetMessageW,
+        CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
         GetWindowTextLengthW, GetWindowTextW, HMENU, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, SW_SHOW, SendMessageW, ShowWindow, TranslateMessage, WM_APP, WM_COMMAND,
         WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
@@ -48,7 +47,15 @@ mod win_ui {
     const WM_APP_DONE: u32 = WM_APP + 2;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // Edit control constants not always re-exported identically across windows-sys versions.
+    // Explicit Win32 control constants with exact types for windows-sys 0.61.
+    const BS_PUSHBUTTON: u32 = 0x0000_0000;
+    const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
+    const BST_UNCHECKED: usize = 0;
+    const BST_CHECKED: usize = 1;
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
     const ES_MULTILINE: u32 = 0x0004;
     const ES_AUTOVSCROLL: u32 = 0x0040;
     const ES_AUTOHSCROLL: u32 = 0x0080;
@@ -262,7 +269,7 @@ mod win_ui {
                         22,
                         ID_CHK_DLSS,
                     );
-                    SendMessageW(chk_dlss, BM_SETCHECK, BST_CHECKED as usize, 0);
+                    SendMessageW(chk_dlss, BM_SETCHECK, BST_CHECKED, 0);
 
                     let chk_fg = make(
                         "BUTTON",
@@ -275,7 +282,7 @@ mod win_ui {
                         22,
                         ID_CHK_FRAMEGEN,
                     );
-                    SendMessageW(chk_fg, BM_SETCHECK, BST_UNCHECKED as usize, 0);
+                    SendMessageW(chk_fg, BM_SETCHECK, BST_UNCHECKED, 0);
 
                     let chk_series_s = make(
                         "BUTTON",
@@ -288,7 +295,7 @@ mod win_ui {
                         22,
                         ID_CHK_SERIES_S,
                     );
-                    SendMessageW(chk_series_s, BM_SETCHECK, BST_CHECKED as usize, 0);
+                    SendMessageW(chk_series_s, BM_SETCHECK, BST_CHECKED, 0);
 
                     let btn_compile = make(
                         "BUTTON",
