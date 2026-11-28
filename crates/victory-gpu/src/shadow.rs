@@ -248,6 +248,11 @@ fn card_limits() -> (u64, u64) {
         {
             min_bytes = kib << 10;
         }
+        // On 8 GB cards (WDDM budget <= 9 GiB), keeping 64 KiB buffers in VRAM
+        // consumes ~1 GB and starves city textures; keep only >= 256 KiB buffers.
+        if vram_budget.is_some_and(|b| b <= 9 << 30) && min_bytes < (256 << 10) {
+            min_bytes = 256 << 10;
+        }
         if card_all() {
             min_bytes = 0;
         }
@@ -1717,24 +1722,22 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // Helpers woken: one for each job beyond the one this thread takes
-    // first, at most all of them. All were woken for every call (4 for 2
-    // jobs), and those that found nothing went back to sleep; a helper busy
-    // meanwhile looks at the queue before it sleeps again, and this thread
-    // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if done.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *done.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    done.2.notify_all();
                 }
             }));
         }
@@ -1754,10 +1757,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| done.0.load(Ordering::Acquire) == 0);
+    if done.0.load(Ordering::Acquire) > 0 {
+        let mut finished = done.1.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished && done.0.load(Ordering::Acquire) > 0 {
+            finished = done.2.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1771,19 +1776,30 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    let step = (n / (threads * 8)).clamp(1, 16);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let from = next.fetch_add(step, Ordering::Relaxed);
+                    if from >= n {
                         break;
                     }
-                    work(i);
+                    let to = (from + step).min(n);
+                    for i in from..to {
+                        work(i);
+                    }
                 }
             }) as Job
         })
