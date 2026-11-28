@@ -92,7 +92,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 16 * GIB))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {

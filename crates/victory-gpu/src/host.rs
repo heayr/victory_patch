@@ -3452,6 +3452,12 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    if relay() {
+        // With relay, settle() only waits on RELAY_MOVED; holding `submitted`
+        // here stalls `victory-behind` for milliseconds at every present/fence.
+        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        return;
+    }
     let Some(host) = host() else {
         return;
     };
