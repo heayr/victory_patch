@@ -88,10 +88,9 @@ impl TargetProfile {
         hex[..16].to_owned()
     }
 
-    /// Recommended worker count for offline AOT compilation passes (leaves 2 cores free
-    /// so the system stays responsive).
+    /// Recommended worker count for offline AOT compilation passes (uses all physical cores).
     pub fn aot_worker_threads(&self) -> usize {
-        self.cpu.physical_cores.saturating_sub(2).clamp(2, 6)
+        self.cpu.physical_cores.clamp(2, 16)
     }
 
     /// Recommended DirectStorage worker count to avoid saturating the shared L3 cache.
@@ -121,7 +120,7 @@ mod tests {
         assert_eq!(profile.gpu.wave_size, 32);
         assert_eq!(profile.recommended_dstorage_workers(), 4);
         assert_eq!(profile.recommended_texture_room_percent(true), 78);
-        assert_eq!(profile.aot_worker_threads(), 6);
+        assert_eq!(profile.aot_worker_threads(), 8);
     }
 
     #[test]

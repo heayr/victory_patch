@@ -161,7 +161,7 @@ enum Command {
     /// (Wave32, SM 6.6, deterministic cache + crash-safe negative cache).
     Compile {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: 6 on 8-core Zen 3).
+        /// Worker threads (default: 8 on 8-core Zen 3).
         #[arg(long)]
         jobs: Option<usize>,
         /// Also scan giant (>64 MB) world/map archives.
