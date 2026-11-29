@@ -1359,18 +1359,10 @@ impl TextureQueue {
                 if e.looks > 0 || mapped {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
-                    let checked_pos = if again {
-                        if let Some(&checked) = self.checked.get(&e.index) {
-                            let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
-                            pos
-                        } else {
-                            NO_CHECKED
-                        }
-                    } else {
-                        NO_CHECKED
-                    };
-                    due.again.push((e.index, e.write, checked_pos));
+                    // Defer `self.checked` lookups until after `Due::ordered`
+                    // truncates to `max`, keeping the full-queue scan lock-free
+                    // of random HashMap probes.
+                    due.again.push((e.index, e.write, if again { 1 } else { NO_CHECKED }));
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -1383,6 +1375,7 @@ impl TextureQueue {
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let c = self.collect_due_and_census(frame, &mut due);
+        due.checked = self.checked.clone();
         (due, c)
     }
 
@@ -1447,18 +1440,20 @@ pub(crate) enum Told {
 struct Due {
     again: Vec<(u32, u64, u32)>,
     fresh: Vec<(u32, u64)>,
-    checked: Vec<Checked>,
+    #[cfg(test)]
+    checked: FastMap<u32, Checked>,
 }
 
 const _: () = assert!(std::mem::size_of::<(u32, u64, u32)>() == 16);
 const _: () = assert!(std::mem::size_of::<(u32, u64)>() == 16);
 
 impl Due {
-    fn with_capacity(again: usize, fresh: usize, checked: usize) -> Self {
+    fn with_capacity(again: usize, fresh: usize) -> Self {
         Due {
             again: Vec::with_capacity(again),
             fresh: Vec::with_capacity(fresh),
-            checked: Vec::with_capacity(checked),
+            #[cfg(test)]
+            checked: FastMap::default(),
         }
     }
 
@@ -1468,13 +1463,13 @@ impl Due {
         self.ordered(max).0
     }
 
-    /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
-    /// each when they were taken.
-    fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+    /// [`Due::order`], and beside it the indices in `order` whose
+    /// [`TextureQueue::checked`] entry should be fetched for the selected slots.
+    fn ordered_deferred(self, max: usize) -> (Vec<(u32, u64)>, Vec<usize>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
+        let Due { mut again, mut fresh, .. } = self;
         // By the number of the write, counted over the run.
         if again.len() > max {
             again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
@@ -1483,10 +1478,12 @@ impl Due {
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         let cap = (again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
-        let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
+        let mut need_checked: Vec<usize> = Vec::new();
+        for &(index, write, checked_flag) in &again {
+            if checked_flag != NO_CHECKED {
+                need_checked.push(order.len());
+            }
             order.push((index, write));
-            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
@@ -1523,7 +1520,17 @@ impl Due {
                 }
             }
         }
-        known.resize(order.len(), None);
+        (order, need_checked)
+    }
+
+    #[cfg(test)]
+    fn ordered(mut self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let checked = std::mem::take(&mut self.checked);
+        let (order, need_checked) = self.ordered_deferred(max);
+        let mut known = vec![None; order.len()];
+        for idx in need_checked {
+            known[idx] = checked.get(&order[idx].0).copied();
+        }
         (order, known)
     }
 }
@@ -2665,7 +2672,7 @@ impl HostHeap {
             return (Vec::new(), Vec::new(), census);
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
-        let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
+        let mut due = Due::with_capacity(hints[0], hints[1]);
         let census = {
             let textures = self.queue(super::queue_site::DUE);
             textures.collect_due_and_census(frame, &mut due)
@@ -2673,8 +2680,17 @@ impl HostHeap {
         let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
-        self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
+        let (order, need_checked) = due.ordered_deferred(max);
+        let mut known = vec![None; order.len()];
+        if !need_checked.is_empty() {
+            let textures = self.queue(super::queue_site::DUE);
+            for idx in need_checked {
+                let (slot, write) = order[idx];
+                if textures.same_pos(slot, write).is_some() {
+                    known[idx] = textures.checked.get(&slot).copied();
+                }
+            }
+        }
         (order, known, census)
     }
 

@@ -273,7 +273,7 @@ struct Span {
 /// keeps that for all).
 fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
     let mut order: Vec<usize> = (0..places.len()).collect();
-    order.sort_by_key(|&i| (places[i].from, places[i].level, places[i].src));
+    order.sort_unstable_by_key(|&i| (places[i].from, places[i].level, places[i].src));
     let mut spans: Vec<Span> = Vec::new();
     // Whether the last span takes more places.
     let mut open = false;
@@ -967,14 +967,13 @@ impl Host {
         // in `read_at`: where in the buffer between their bytes are is laid
         // out once all are known ([`lay_out`]), and `Op::at` holds the number
         // until then.
-        type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
-        let mut places: FastMap<(usize, usize, usize, u32), usize> = FastMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut read_at: Vec<Place> = Vec::new();
         // The host copy each of `read_at` reads.
         let mut read_from: Vec<Arc<Shadow>> = Vec::new();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: FastMap<(usize, usize), Arc<Shadow>> = FastMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut room: HashMap<usize, ()> = HashMap::default();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1090,23 +1089,25 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let mut reads: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
+        let mut writes: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
         for level in 0..=levels {
-            // One copy for each span of places of this level.
-            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
-                .iter()
-                .filter(|s| s.level == level)
-                .map(|s| {
+            reads.clear();
+            for s in &read_spans {
+                if s.level == level {
                     let from = &read_from[s.first];
-                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
-                })
-                .collect();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
+                    reads.push((&from.buffer, from.offset(s.src as u64), s.at, s.len as u64));
+                }
+            }
+            writes.clear();
+            for op in &ops {
+                if op.level == level {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                        To::Slot(..) => {}
+                    }
                 }
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
