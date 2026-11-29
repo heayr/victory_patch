@@ -209,7 +209,7 @@ pub(crate) struct HostHeap {
     /// are due: such a texture is uploaded when a draw reads it through a
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
-    textures: Mutex<TextureQueue>,
+    textures: std::sync::RwLock<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
@@ -2428,7 +2428,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: std::sync::RwLock::new(TextureQueue::with_marks(marks.clone())),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
@@ -2533,7 +2533,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// (`super::queue_site`): for the places that hold it for many slots at a
 /// time, how long it was held is counted when it is let go.
 struct QueueGuard<'a> {
-    queue: std::sync::MutexGuard<'a, TextureQueue>,
+    queue: std::sync::RwLockWriteGuard<'a, TextureQueue>,
     held: Option<(usize, std::time::Instant)>,
 }
 
@@ -2558,20 +2558,40 @@ impl Drop for QueueGuard<'_> {
     }
 }
 
+struct QueueReadGuard<'a> {
+    queue: std::sync::RwLockReadGuard<'a, TextureQueue>,
+    held: Option<(usize, std::time::Instant)>,
+}
+
+impl std::ops::Deref for QueueReadGuard<'_> {
+    type Target = TextureQueue;
+    fn deref(&self) -> &TextureQueue {
+        &self.queue
+    }
+}
+
+impl Drop for QueueReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((site, since)) = self.held {
+            super::QUEUE_LOCK[2][site].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl HostHeap {
-    /// The queue of textures picked by index, locked by place `site`
+    /// The queue of textures picked by index, write-locked by place `site`
     /// (`super::queue_site`); the lock taken, a wait for it, and how long
     /// the places that hold it for many slots held it are counted
     /// (`super::LOCK_WAITS`, `super::QUEUE_LOCK`).
     fn queue(&self, site: usize) -> QueueGuard<'_> {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
-        let queue = match self.textures.try_lock() {
+        let queue = match self.textures.try_write() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let started = std::time::Instant::now();
-                let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                let queue = self.textures.write().unwrap_or_else(|e| e.into_inner());
                 super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
                 queue
             }
@@ -2579,6 +2599,26 @@ impl HostHeap {
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
         let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
         QueueGuard { queue, held }
+    }
+
+    /// Read-only access to the texture queue by place `site`, allowing
+    /// concurrent readers (`DUE`, `OTHER`) without blocking each other.
+    fn queue_read(&self, site: usize) -> QueueReadGuard<'_> {
+        use super::queue_site::{DUE, MADE_DUE, STALE};
+        use std::sync::atomic::Ordering::Relaxed;
+        let queue = match self.textures.try_read() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let started = std::time::Instant::now();
+                let queue = self.textures.read().unwrap_or_else(|e| e.into_inner());
+                super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
+                queue
+            }
+        };
+        super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
+        let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
+        QueueReadGuard { queue, held }
     }
 
     /// Whether the queue holds title slot `index`, by its marks
@@ -2668,13 +2708,13 @@ impl HostHeap {
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         if max == 0 {
-            let census = self.queue(super::queue_site::DUE).census(frame);
+            let census = self.queue_read(super::queue_site::DUE).census(frame);
             return (Vec::new(), Vec::new(), census);
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1]);
         let census = {
-            let textures = self.queue(super::queue_site::DUE);
+            let textures = self.queue_read(super::queue_site::DUE);
             textures.collect_due_and_census(frame, &mut due)
         };
         let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
@@ -2683,7 +2723,7 @@ impl HostHeap {
         let (order, need_checked) = due.ordered_deferred(max);
         let mut known = vec![None; order.len()];
         if !need_checked.is_empty() {
-            let textures = self.queue(super::queue_site::DUE);
+            let textures = self.queue_read(super::queue_site::DUE);
             for idx in need_checked {
                 let (slot, write) = order[idx];
                 if textures.same_pos(slot, write).is_some() {
@@ -2737,7 +2777,7 @@ impl HostHeap {
         let writes = if queue_marks() {
             self.marks.writes()
         } else {
-            self.queue(super::queue_site::OTHER).writes
+            self.queue_read(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
@@ -2748,7 +2788,7 @@ impl HostHeap {
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let mut out = self.queue(super::queue_site::OTHER).all_due(frame);
+        let mut out = self.queue_read(super::queue_site::OTHER).all_due(frame);
         out.sort_unstable_by_key(|&(index, _)| index);
         out
     }
@@ -2785,7 +2825,7 @@ impl HostHeap {
 
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.queue(super::queue_site::TELL).checked(index)
+        self.queue_read(super::queue_site::TELL).checked(index)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2812,7 +2852,7 @@ impl HostHeap {
     /// Bytes of title slot `index`'s memory that were mapped when it was
     /// last uploaded in part (0: not uploaded, or whole).
     pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
-        self.queue(super::queue_site::TELL).mapped(index)
+        self.queue_read(super::queue_site::TELL).mapped(index)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -4738,7 +4778,7 @@ impl HostHeap {
     /// `index` at `frame`, in a few words (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
-        self.queue(super::queue_site::OTHER).slot_state(index, frame)
+        self.queue_read(super::queue_site::OTHER).slot_state(index, frame)
     }
 
     /// The view host slot `index` was made from, in a few words, with the

@@ -4322,12 +4322,12 @@ fn declare_once() -> bool {
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
-    // Where each copy is in it, and the ranges seen: dispatches declare the
-    // same ranges thousands of times a frame.
-    let mut places: ByCopy<usize> = ByCopy::default();
-    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+fn declared_writes_slice(
+    runs: &[&HostList],
+    back: &mut Vec<Declared>,
+    places: &mut ByCopy<usize>,
+    seen: &mut std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+) {
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
@@ -4340,6 +4340,45 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                     back.len() - 1
                 });
                 back[i].1.push((*address, *address + *len));
+            }
+        }
+    }
+}
+
+fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    let mut back: Vec<Declared> = Vec::new();
+    // Where each copy is in it, and the ranges seen: dispatches declare the
+    // same ranges thousands of times a frame.
+    let mut places: ByCopy<usize> = ByCopy::default();
+    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    if runs.len() < 16 {
+        declared_writes_slice(runs, &mut back, &mut places, &mut seen);
+        return back;
+    }
+    let chunk = runs.len().div_ceil(8).max(2);
+    let n_chunks = runs.len().div_ceil(chunk);
+    let slots: Vec<Mutex<Vec<Declared>>> = (0..n_chunks).map(|_| Mutex::new(Vec::new())).collect();
+    crate::shadow::wide_each_ref(n_chunks, &|c| {
+        let lo = c * chunk;
+        let hi = (lo + chunk).min(runs.len());
+        let mut local_back = Vec::new();
+        let mut local_places = ByCopy::default();
+        let mut local_seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+        declared_writes_slice(&runs[lo..hi], &mut local_back, &mut local_places, &mut local_seen);
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = local_back;
+    });
+    for slot in slots {
+        let local_back = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (shadow, ranges) in local_back {
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let i = *places.entry(key).or_insert_with(|| {
+                back.push((shadow, Vec::new()));
+                back.len() - 1
+            });
+            for (from, to) in ranges {
+                if seen.insert((key, from, to - from)) {
+                    back[i].1.push((from, to));
+                }
             }
         }
     }

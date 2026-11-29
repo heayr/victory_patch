@@ -1921,24 +1921,13 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
-                }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+    wide_each_ref(n, &work);
+}
+
+/// Borrowed-closure variant of [`wide_each`]: avoids `'static` + `Arc` wrapping
+/// so callers can borrow slices and state directly on their stack.
+pub(crate) fn wide_each_ref(n: usize, work: &(dyn Fn(usize) + Sync)) {
+    wide_chunks_ref(n, work, 0, 1, &|_, _| {});
 }
 
 /// Calls `first` on `0..first_n` (one item per claim) and `second` on
@@ -1949,6 +1938,18 @@ pub(crate) fn wide_chunks(
     second_n: usize,
     chunk: usize,
     second: impl Fn(usize, usize) + Send + Sync + 'static,
+) {
+    wide_chunks_ref(first_n, &first, second_n, chunk, &second);
+}
+
+/// Borrowed-closure variant of [`wide_chunks`]: keeps atomic counters and
+/// borrowed closures on the caller's stack while `DoneLatch` synchronizes exit.
+pub(crate) fn wide_chunks_ref(
+    first_n: usize,
+    first: &(dyn Fn(usize) + Sync),
+    second_n: usize,
+    chunk: usize,
+    second: &(dyn Fn(usize, usize) + Sync),
 ) {
     let chunk = chunk.max(1);
     let jobs_needed = first_n + second_n.div_ceil(chunk);
@@ -1968,33 +1969,94 @@ pub(crate) fn wide_chunks(
         }
         return;
     }
-    let next_first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let next_second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let first = Arc::new(first);
-    let second = Arc::new(second);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next_first, next_second) = (next_first.clone(), next_second.clone());
-            let (first, second) = (first.clone(), second.clone());
-            Box::new(move || {
-                loop {
-                    let i = next_first.fetch_add(1, Ordering::Relaxed);
-                    if i >= first_n {
-                        break;
-                    }
-                    first(i);
+    struct ScopeCtx<'a> {
+        first_n: usize,
+        second_n: usize,
+        chunk: usize,
+        next_first: AtomicUsize,
+        next_second: AtomicUsize,
+        first: &'a (dyn Fn(usize) + Sync),
+        second: &'a (dyn Fn(usize, usize) + Sync),
+    }
+    impl ScopeCtx<'_> {
+        fn run(&self) {
+            loop {
+                let i = self.next_first.fetch_add(1, Ordering::Relaxed);
+                if i >= self.first_n {
+                    break;
                 }
-                loop {
-                    let start = next_second.fetch_add(chunk, Ordering::Relaxed);
-                    if start >= second_n {
-                        break;
-                    }
-                    second(start, (start + chunk).min(second_n));
+                (self.first)(i);
+            }
+            loop {
+                let start = self.next_second.fetch_add(self.chunk, Ordering::Relaxed);
+                if start >= self.second_n {
+                    break;
                 }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+                (self.second)(start, (start + self.chunk).min(self.second_n));
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct CtxPtr(*const ScopeCtx<'static>);
+    // SAFETY: `ScopeCtx` outlives all worker executions because `wide_chunks_ref`
+    // waits on `latch` (`Acquire` matching worker `AcqRel` `fetch_sub`) before returning.
+    unsafe impl Send for CtxPtr {}
+
+    let ctx = ScopeCtx {
+        first_n,
+        second_n,
+        chunk,
+        next_first: AtomicUsize::new(0),
+        next_second: AtomicUsize::new(0),
+        first,
+        second,
+    };
+    // SAFETY: erased lifetime is bounded by the `latch` join barrier below.
+    let ctx_ptr = CtxPtr(std::ptr::from_ref(&ctx).cast::<ScopeCtx<'static>>());
+
+    struct DoneLatch {
+        left: AtomicUsize,
+        lock: Mutex<()>,
+        done: std::sync::Condvar,
+    }
+    let worker_count = threads - 1;
+    let latch = Arc::new(DoneLatch {
+        left: AtomicUsize::new(worker_count),
+        lock: Mutex::new(()),
+        done: std::sync::Condvar::new(),
+    });
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..worker_count {
+            let latch = latch.clone();
+            let ptr = ctx_ptr;
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
+                // SAFETY: `ctx` on caller stack is alive until `latch.left == 0`.
+                unsafe { (&*ptr.0).run() };
+                if latch.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = latch.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    latch.done.notify_all();
+                }
+            }));
+        }
+    }
+    if worker_count >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..worker_count).for_each(|_| workers.more.notify_one());
+    }
+    // Run one share inline on the calling thread while workers pick up the rest.
+    ctx.run();
+    spin(|| latch.left.load(Ordering::Acquire) == 0);
+    if latch.left.load(Ordering::Acquire) > 0 {
+        let mut guard = latch.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while latch.left.load(Ordering::Acquire) > 0 {
+            guard = latch.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].

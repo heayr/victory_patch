@@ -660,61 +660,107 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// every other step), read in the same walk under each list's lock: one
 /// look-up and lock per fill afterwards was some 6,500 a frame on the
 /// submitting thread.
+fn does_and_fills_list(
+    written: &[(usize, usize)],
+    list: &HostList,
+    fills: bool,
+    does: &mut Vec<Does>,
+    steps: &mut Vec<(usize, usize)>,
+    dests: &mut Vec<Option<FillTo>>,
+) {
+    let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
+    for (i, step) in list.deferred().copies.iter().enumerate() {
+        does.push(match step {
+            &Step::Copy(dst, src, len) => Does::Copy {
+                dst,
+                src,
+                len,
+                asked: copy_blocked(written, dst, src, len).is_some(),
+            },
+            Step::Fill(_, src, len, to) => Does::Fill {
+                src: *src,
+                len: *len,
+                asked: read_blocked(written, *src, *len),
+                to: to.is_some(),
+            },
+            Step::Texture(staging) => {
+                let (at, len) = staging.memory();
+                Does::Read {
+                    from: at,
+                    to: at + len,
+                    asked: touches(written, at, at + len),
+                }
+            }
+            &Step::Plane((at, len), _) => Does::Read {
+                from: at,
+                to: at.saturating_add(len),
+                asked: touches(written, at, at.saturating_add(len)),
+            },
+            &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+            Step::Refresh(shadow, at, len) => Does::Refresh {
+                shadow: Arc::as_ptr(shadow) as usize,
+                from: *at,
+                to: *at + *len,
+            },
+            Step::Run(_) => Does::Run,
+            Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+            Step::GpuWrite(..) | Step::Host(..) => continue,
+        });
+        steps.push((list_ptr, i));
+        if fills {
+            dests.push(match step {
+                Step::Fill(_, _, _, to) => to.clone(),
+                _ => None,
+            });
+        }
+    }
+}
+
 fn does_and_fills(
     written: &[(usize, usize)],
     runs: &[&HostList],
     fills: bool,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
-    let mut does = Vec::new();
-    let mut dests = Vec::new();
-    // Which step each is. One list's lock at a time: a submission may
-    // name a list twice.
-    let mut steps = Vec::new();
-    for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
-            does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
-                    dst,
-                    src,
-                    len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
-                },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    Does::Read {
-                        from: at,
-                        to: at + len,
-                        asked: touches(written, at, at + len),
-                    }
-                }
-                &Step::Plane((at, len), _) => Does::Read {
-                    from: at,
-                    to: at.saturating_add(len),
-                    asked: touches(written, at, at.saturating_add(len)),
-                },
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
-                },
-                Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
-            });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
-            if fills {
-                dests.push(match step {
-                    Step::Fill(_, _, _, to) => to.clone(),
-                    _ => None,
-                });
-            }
+    if runs.len() < 16 {
+        let mut does = Vec::new();
+        let mut dests = Vec::new();
+        let mut steps = Vec::new();
+        for list in runs {
+            does_and_fills_list(written, list, fills, &mut does, &mut steps, &mut dests);
+        }
+        return (does, steps, dests);
+    }
+    let chunk = runs.len().div_ceil(8).max(2);
+    let n_chunks = runs.len().div_ceil(chunk);
+    let slots: Vec<std::sync::Mutex<(Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>)>> =
+        (0..n_chunks).map(|_| std::sync::Mutex::new(Default::default())).collect();
+    crate::shadow::wide_each_ref(n_chunks, &|c| {
+        let lo = c * chunk;
+        let hi = (lo + chunk).min(runs.len());
+        let mut d = Vec::new();
+        let mut s = Vec::new();
+        let mut dt = Vec::new();
+        for list in &runs[lo..hi] {
+            does_and_fills_list(written, list, fills, &mut d, &mut s, &mut dt);
+        }
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = (d, s, dt);
+    });
+    let mut total_does = 0usize;
+    let mut total_dests = 0usize;
+    for slot in &slots {
+        let g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        total_does += g.0.len();
+        total_dests += g.2.len();
+    }
+    let mut does = Vec::with_capacity(total_does);
+    let mut steps = Vec::with_capacity(total_does);
+    let mut dests = Vec::with_capacity(total_dests);
+    for slot in slots {
+        let (mut d, mut s, mut dt) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        does.append(&mut d);
+        steps.append(&mut s);
+        if fills {
+            dests.append(&mut dt);
         }
     }
     (does, steps, dests)
