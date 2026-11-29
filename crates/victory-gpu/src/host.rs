@@ -228,7 +228,17 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// lay in a texture made in the same tenth of a second, in a new block).
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WAIT_RESIDENT") {
+        Some(v) => v != "0",
+        None => {
+            let small_vram = victory_shader::emit::host::hardware_adapter()
+                .is_some_and(|(_, _, own)| own <= 9u64 << 30);
+            if small_vram {
+                tracing::info!("VICTORY_WAIT_RESIDENT defaulted to 0 for <=9 GiB VRAM card");
+            }
+            !small_vram
+        }
+    })
 }
 
 /// The flag memory is made with that [`resident`] waits for.

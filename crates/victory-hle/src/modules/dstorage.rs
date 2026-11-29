@@ -321,9 +321,20 @@ struct Files {
     io: Io,
 }
 
+fn dstorage_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(2, 4)))
+    })
+}
+
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = dstorage_workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -639,10 +650,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
-        };
+        let workers = dstorage_workers();
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
