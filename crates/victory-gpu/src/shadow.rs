@@ -1945,11 +1945,23 @@ pub(crate) fn wide_chunks(
     if jobs_needed == 0 {
         return;
     }
+    let threads = (wide_threads() + 1).min(jobs_needed);
+    if threads <= 1 {
+        for i in 0..first_n {
+            first(i);
+        }
+        let mut start = 0;
+        while start < second_n {
+            let end = (start + chunk).min(second_n);
+            second(start, end);
+            start = end;
+        }
+        return;
+    }
     let next_first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let next_second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let first = Arc::new(first);
     let second = Arc::new(second);
-    let threads = (wide_threads() + 1).min(jobs_needed);
     let jobs = (0..threads)
         .map(|_| {
             let (next_first, next_second) = (next_first.clone(), next_second.clone());
