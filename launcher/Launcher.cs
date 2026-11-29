@@ -575,12 +575,6 @@ namespace Foxhound
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
-            // Use 32 GB+ host RAM aggressively for zero-copy buffers.
-            if (MemoryCheck.RamGb() >= 24)
-            {
-                env["VICTORY_INPLACE"] = "1";
-                env["VICTORY_INPLACE_MB"] = "8192";
-            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
