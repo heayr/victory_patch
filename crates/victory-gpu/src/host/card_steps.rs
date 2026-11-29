@@ -579,9 +579,12 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
     }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
-    // The copies among them, which alone put others behind them or have to
-    // stand behind others.
-    let mut copies: Vec<usize> = Vec::new();
+    // Cached (r, w, level) for every item in `out`, plus a compact list and
+    // bounding box of copy write ranges so fills skip non-overlapping copies in O(1).
+    let mut out_rw: Vec<((usize, usize), (usize, usize), u32)> = Vec::with_capacity(order.len());
+    let mut copy_writes: Vec<((usize, usize), u32)> = Vec::new();
+    let mut copies_w_min = usize::MAX;
+    let mut copies_w_max = 0usize;
     for &i in &order {
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
@@ -591,28 +594,24 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
         if writes {
-            for (j, at) in out.iter().copied() {
-                let Some((jr, jw)) = reads_writes(&does[j]) else {
-                    continue;
-                };
+            for &(jr, jw, at) in &out_rw {
                 if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                     level = at + 1;
                 }
             }
-        } else if !copies.is_empty() {
-            for &k in &copies {
-                let (j, at) = out[k];
-                let Some((jr, jw)) = reads_writes(&does[j]) else {
-                    continue;
-                };
-                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+        } else if !copy_writes.is_empty() && r.1 > copies_w_min && r.0 < copies_w_max {
+            for &(jw, at) in &copy_writes {
+                if at >= level && meet(jw, r) {
                     level = at + 1;
                 }
             }
         }
         if writes {
-            copies.push(out.len());
+            copies_w_min = copies_w_min.min(w.0);
+            copies_w_max = copies_w_max.max(w.1);
+            copy_writes.push((w, level));
         }
+        out_rw.push((r, w, level));
         out.push((i, level));
     }
     Ok(out)
