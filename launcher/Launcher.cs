@@ -575,6 +575,12 @@ namespace Foxhound
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            // Use 32 GB+ host RAM aggressively for zero-copy buffers.
+            if (MemoryCheck.RamGb() >= 24)
+            {
+                env["VICTORY_INPLACE"] = "1";
+                env["VICTORY_INPLACE_MB"] = "8192";
+            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -1452,13 +1458,17 @@ namespace Foxhound
             quit.Click += delegate { Close(); };
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
             Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(x + w - 176, 22); recommend.Size = new Size(176, 30);
+            recommend.Location = new Point(x + w - 176, 18); recommend.Size = new Size(176, 28);
             recommend.Enter += delegate { panel.Hint.Text = "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."; };
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Button aotCompile = Theme.Button("AOT Compile (Wave32)", false);
+            aotCompile.Location = new Point(x + w - 176, 50); aotCompile.Size = new Size(176, 28);
+            aotCompile.Enter += delegate { panel.Hint.Text = "Precompiles shaders specifically for Ada Wave32 on 6 cores at BelowNormal priority so your PC stays responsive."; };
+            aotCompile.Click += delegate { RunAotCompile(aotCompile); };
+            Controls.AddRange(new Control[] { head, sub, recommend, aotCompile, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -1527,6 +1537,68 @@ namespace Foxhound
                 if (Recommended.Ask(this, store, card, true)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             }
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
+        }
+
+        void RunAotCompile(Button btn)
+        {
+            if (!File.Exists(Victory))
+            {
+                status.Text = "victory.exe is not beside this launcher.";
+                return;
+            }
+            string exe = store.Get("game_exe", "");
+            string gameDir = exe.Length > 0 ? Path.GetDirectoryName(exe) : "";
+            if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir))
+            {
+                status.Text = "Choose the Game folder first.";
+                return;
+            }
+            btn.Enabled = false;
+            status.Text = "AOT Compile (Wave32) started at low priority...";
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(Victory, "compile \"" + gameDir + "\"");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    using (Process p = Process.Start(psi))
+                    {
+                        try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                        p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                        {
+                            if (!string.IsNullOrEmpty(e.Data) && !IsDisposed && IsHandleCreated)
+                            {
+                                BeginInvoke((MethodInvoker)delegate { status.Text = e.Data; });
+                            }
+                        };
+                        p.BeginOutputReadLine();
+                        p.WaitForExit();
+                        int code = p.ExitCode;
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                status.Text = code == 0 ? "AOT Compile (Wave32) finished." : "AOT Compile exited with code " + code;
+                                btn.Enabled = true;
+                            });
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            status.Text = "AOT Compile error: " + ex.Message;
+                            btn.Enabled = true;
+                        });
+                    }
+                }
+            });
         }
 
         void PickGame()

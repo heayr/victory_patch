@@ -101,7 +101,7 @@ pub(crate) fn limited_host_ram() -> bool {
         let limited = match forced.as_deref() {
             Some("1") => true,
             Some("0") => false,
-            _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
+            _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 16 * GIB),
         };
         if forced.is_some() {
             tracing::info!(limited, "host-memory budgets of a smaller PC (VICTORY_RESIDENCY_LIMITED)");

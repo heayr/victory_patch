@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod compile;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -153,6 +154,20 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Show the active target compiler profile, deterministic cache fingerprint,
+    /// and recommended hardware tuning parameters.
+    CompilerInfo,
+    /// Target-specific AOT shader precompilation using the Zen 3 + Ada 8GB profile
+    /// (Wave32, SM 6.6, deterministic cache + crash-safe negative cache).
+    Compile {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: 6 on 8-core Zen 3).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Also scan giant (>64 MB) world/map archives.
+        #[arg(long)]
+        full: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -249,6 +264,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::CompilerInfo => show_compiler_info(),
+        Command::Compile { paths, jobs, full } => compile::run(paths, jobs, full),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output
@@ -292,6 +309,42 @@ fn show_config() -> Result<()> {
             println!("POLICY VIOLATION: {e}");
         }
     }
+    Ok(())
+}
+
+fn show_compiler_info() -> Result<()> {
+    let profile = victory_compiler::TargetProfile::zen3_ada_8gb();
+    let cfg = victory_core::Config::load()?;
+    let cache_dir = cfg.cache_subdir("compiler")?;
+    let _cache = victory_compiler::ArtifactCache::open(&cache_dir)?;
+
+    println!("compiler_version  : {}", victory_compiler::COMPILER_VERSION);
+    println!("target_id         : {}", profile.id);
+    println!("target_fingerprint: {}", profile.fingerprint());
+    println!(
+        "cpu               : {} ({}C/{}T, {} MB L3, {} GB RAM)",
+        profile.cpu.name,
+        profile.cpu.physical_cores,
+        profile.cpu.logical_threads,
+        profile.cpu.l3_cache_mb,
+        profile.cpu.host_ram_gb
+    );
+    println!(
+        "gpu               : {} (Wave{}, SM {}.{}, {} GB VRAM, PCIe x{})",
+        profile.gpu.name,
+        profile.gpu.wave_size,
+        profile.gpu.shader_model_major,
+        profile.gpu.shader_model_minor,
+        profile.gpu.vram_gb,
+        profile.gpu.pcie_lanes
+    );
+    println!("aot_workers       : {}", profile.aot_worker_threads());
+    println!("dstorage_workers  : {}", profile.recommended_dstorage_workers());
+    println!(
+        "texture_room_dlss : {}%",
+        profile.recommended_texture_room_percent(true)
+    );
+    println!("artifact_cache    : {}", cache_dir.display());
     Ok(())
 }
 
