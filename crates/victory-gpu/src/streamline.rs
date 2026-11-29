@@ -695,6 +695,11 @@ pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
 
+/// Whether DLSS Frame Generation is enabled (`VICTORY_FRAMEGEN=1` and loaded).
+pub fn framegen_active() -> bool {
+    PLAN.get().is_some_and(|p| p.framegen)
+}
+
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
 /// feature functions are fetched, and, for frame generation, the direct
 /// queue is made through Streamline's device proxy. The native queue to use
