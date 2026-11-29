@@ -3742,15 +3742,38 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
+fn recycle_tx() -> &'static std::sync::mpsc::SyncSender<Vec<(Vec<crate::list::Detached>, Vec<usize>)>> {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<Vec<(Vec<crate::list::Detached>, Vec<usize>)>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(Vec<crate::list::Detached>, Vec<usize>)>>(128);
+        let _ = std::thread::Builder::new().name("victory-recycle".into()).spawn(move || {
+            crate::cores::keep_on_fast_cores("victory-recycle");
+            while let Ok(batch) = rx.recv() {
+                for (lists, order) in batch {
+                    crate::list::recycle(lists, &order);
+                }
+            }
+        });
+        tx
+    })
+}
+
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        if n == 0 {
+            return;
+        }
         line.landed.drain(..n).collect()
     };
-    for (lists, order) in landed {
-        crate::list::recycle(lists, &order);
+    if let Err(std::sync::mpsc::TrySendError::Full(landed) | std::sync::mpsc::TrySendError::Disconnected(landed)) =
+        recycle_tx().try_send(landed)
+    {
+        for (lists, order) in landed {
+            crate::list::recycle(lists, &order);
+        }
     }
 }
 
@@ -9117,9 +9140,9 @@ impl Batch {
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            64,
             move |start, end| {
-                let mut need = [0usize; 32];
+                let mut need = [0usize; 64];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
                 if many {
@@ -9303,9 +9326,9 @@ impl Batch {
                     0,
                     |_| {},
                     refreshes.len(),
-                    32,
+                    64,
                     move |start, end| {
-                        let mut need = [0usize; 32];
+                        let mut need = [0usize; 64];
                         let mut need_len = 0usize;
                         let mut skipped = 0u64;
                         if many {
