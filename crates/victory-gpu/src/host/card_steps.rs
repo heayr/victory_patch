@@ -967,13 +967,14 @@ impl Host {
         // in `read_at`: where in the buffer between their bytes are is laid
         // out once all are known ([`lay_out`]), and `Op::at` holds the number
         // until then.
-        let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+        let mut places: FastMap<(usize, usize, usize, u32), usize> = FastMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut read_at: Vec<Place> = Vec::new();
         // The host copy each of `read_at` reads.
         let mut read_from: Vec<Arc<Shadow>> = Vec::new();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        let mut held: FastMap<(usize, usize), Arc<Shadow>> = FastMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut room: HashMap<usize, ()> = HashMap::default();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1117,7 +1118,13 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 4 };
+        let parts = if ops.len() < 256 {
+            1
+        } else if ops.len() < 512 {
+            4
+        } else {
+            8
+        };
         if parts == 1 {
             let mut batch = Vec::with_capacity(ops.len());
             for op in &ops {
