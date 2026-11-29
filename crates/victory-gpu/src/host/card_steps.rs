@@ -465,6 +465,9 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    let mut candidates: Vec<usize> = (0..does.len())
+        .filter(|&i| !matches!(does[i], Does::Fill { to: false, .. } | Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. }))
+        .collect();
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -494,17 +497,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             return Err("too many steps depend on it");
         }
         if !written.is_empty() || has_copy {
-            for (i, d) in does.iter().enumerate() {
-                // A fill that cannot be taken is looked at below.
-                if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
-                    continue;
+            candidates.retain(|&i| {
+                if taken[i] {
+                    return false;
                 }
-                if let Some((r, w)) = reads_writes(d)
-                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
-                {
+                let Some((r, w)) = reads_writes(&does[i]) else {
+                    return false;
+                };
+                if touched(&written, r) || touched(&written, w) || touched(&read, w) {
                     more.push(i);
+                    false
+                } else {
+                    true
                 }
-            }
+            });
         }
     }
     // A copy at its place in a list comes after what is done in front of all
