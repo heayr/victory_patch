@@ -479,7 +479,7 @@ namespace Foxhound
             "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_TEXTURE_STAGE_MS=16", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
             "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
-            "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
+            "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=150",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",
