@@ -9136,11 +9136,12 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let chunk = spans.len().div_ceil(16).clamp(16, 64);
         crate::shadow::wide_chunks(
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            64,
+            chunk,
             move |start, end| {
                 let mut need = [0usize; 64];
                 let mut need_len = 0usize;
@@ -9322,11 +9323,12 @@ impl Batch {
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
+                let chunk = refreshes.len().div_ceil(16).clamp(16, 64);
                 crate::shadow::wide_chunks(
                     0,
                     |_| {},
                     refreshes.len(),
-                    64,
+                    chunk,
                     move |start, end| {
                         let mut need = [0usize; 64];
                         let mut need_len = 0usize;
