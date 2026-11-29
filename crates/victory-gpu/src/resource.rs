@@ -2061,8 +2061,9 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else if budget <= 9u64 << 30 && crate::streamline::framegen_active() {
-        // Leave enough headroom (~2 GiB) for DLSS + Frame Generation on <=9 GiB VRAM cards.
-        budget / 100 * 68
+        // Leave enough headroom (~3.1 GiB) for DLSS + Frame Generation + card buffers on <=9 GiB VRAM cards;
+        // excess textures stay in 32 GiB host RAM via VICTORY_TEXTURES_IN_PC=1.
+        budget / 100 * 56
     } else if budget <= 9u64 << 30 && crate::streamline::serving() {
         // DLSS Super Resolution without FG needs less headroom (~82%).
         budget / 100 * 82
